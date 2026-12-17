@@ -5,6 +5,7 @@ import holidays
 import base64
 import os
 import io
+import re
 from PIL import Image, ImageDraw
 
 st.set_page_config(page_title="경영지원팀 치이카와 일정표", layout="wide", initial_sidebar_state="expanded")
@@ -17,19 +18,42 @@ def tag(name, attrs="", content=""):
     a = f" {attrs}" if attrs else ""
     return f"{LT}{name}{a}{GT}{content}{LT}/{name}{GT}"
 
+def clean_holiday_name(raw_name):
+    if not raw_name:
+        return ""
+    if "설날" in raw_name:
+        return "설날"
+    if "추석" in raw_name:
+        return "추석"
+    if "대체" in raw_name:
+        return "대체휴일"
+    name = raw_name.replace("기독탄신일", "성탄절").replace("어린이날", "어린이날")
+    return name
+
 def load_images():
     bg_files = list()
+    ym_map = dict()
     capture_file = None
+    asset_files = list()
     if os.path.exists(IMAGE_DIR):
         for fname in sorted(os.listdir(IMAGE_DIR)):
             low = fname.lower()
             if low.endswith((".png", ".jpg", ".jpeg", ".webp")):
                 p = os.path.join(IMAGE_DIR, fname)
+                mtime = os.path.getmtime(p)
                 if "capture" in low:
-                    capture_file = p
+                    capture_file = (p, mtime)
+                elif "asset" in low or "aseet" in low:
+                    asset_files.append((p, mtime))
                 else:
-                    bg_files.append(p)
-    return bg_files, capture_file
+                    bg_files.append((p, mtime))
+                    ym_match = re.search(r'(20\d{2}|\d{2})[-_.](1[0-2]|0?[1-9])(?=[^0-9]|$)', fname)
+                    if ym_match:
+                        y_raw = int(ym_match.group(1))
+                        y_num = y_raw if y_raw >= 2000 else 2000 + y_raw
+                        m_num = int(ym_match.group(2))
+                        ym_map[(y_num, m_num)] = p
+    return bg_files, ym_map, capture_file, tuple(asset_files)
 
 def get_b64(path):
     if path and os.path.exists(path):
@@ -38,8 +62,11 @@ def get_b64(path):
     return None
 
 @st.cache_data
-def slice_emoticons(capture_path):
+def slice_emoticons(cap_item):
     res = list()
+    if not cap_item:
+        return res
+    capture_path, _ = cap_item
     if not capture_path or not os.path.exists(capture_path):
         return res
     img = Image.open(capture_path).convert("RGBA")
@@ -58,12 +85,37 @@ def slice_emoticons(capture_path):
             res.append(base64.b64encode(buf.getvalue()).decode())
     return res
 
-bg_list, cap_path = load_images()
-stickers = slice_emoticons(cap_path)
+@st.cache_data
+def prepare_whole_assets(asset_items):
+    res = list()
+    for path, _ in asset_items:
+        if not path or not os.path.exists(path):
+            continue
+        img = Image.open(path).convert("RGBA")
+        for corner in ((0, 0), (img.width - 1, 0), (0, img.height - 1), (img.width - 1, img.height - 1)):
+            if img.getpixel(corner)[3] > 200:
+                ImageDraw.floodfill(img, corner, (255, 255, 255, 0), thresh=38)
+        bbox = img.getbbox()
+        if bbox:
+            img = img.crop(bbox)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        res.append(base64.b64encode(buf.getvalue()).decode())
+    return res
+
+bg_items, ym_bg_map, cap_item, asset_items = load_images()
+stickers = slice_emoticons(cap_item)
+assets = prepare_whole_assets(asset_items)
 
 def icon_img(idx, size=40):
     if stickers and 0 <= idx < len(stickers):
         return f'{LT}img src="data:image/png;base64,{stickers[idx]}" style="width:{size}px;height:{size}px;object-fit:contain;vertical-align:middle;"{GT}'
+    return ""
+
+def asset_img(idx, size=62, extra_style=""):
+    pool = assets if assets else stickers
+    if pool and 0 <= idx < len(pool):
+        return f'{LT}img src="data:image/png;base64,{pool[idx]}" style="width:{size}px;height:{size}px;object-fit:contain;filter:drop-shadow(0 2px 4px rgba(0,0,0,0.14));{extra_style}"{GT}'
     return ""
 if "members" not in st.session_state:
     st.session_state.members = [
@@ -100,8 +152,12 @@ with c2:
 sel_year = st.session_state.cur_year
 sel_month = st.session_state.cur_month
 
-bg_b64 = get_b64(bg_list[(sel_month - 1) % len(bg_list)]) if bg_list else None
-bg_css = f'background-image:url("data:image/png;base64,{bg_b64}");background-size:cover;background-position:center;background-attachment:fixed;' if bg_b64 else "background-color:#FFF9FA;"
+target_bg_path = ym_bg_map.get((sel_year, sel_month))
+if not target_bg_path and bg_items:
+    target_bg_path = bg_items[(sel_year * 12 + sel_month) % len(bg_items)][0]
+
+current_bg_b64 = get_b64(target_bg_path)
+bg_css = f'background-image:url("data:image/png;base64,{current_bg_b64}");background-size:cover;background-position:center;background-attachment:fixed;' if current_bg_b64 else "background-color:#FFF9FA;"
 
 f_btn_css = ""
 filter_opts = [{"name": "전체", "color": "#FFFFFF", "sticker_idx": 33}] + st.session_state.members
@@ -129,14 +185,14 @@ css_str = (
     ".cal-hdr div:last-child{border-right:none;}"
     ".block-container div[data-testid='stHorizontalBlock']{gap:6px!important;margin-bottom:-22px!important;}"
     ".block-container div[data-testid='stElementContainer']{margin-bottom:0!important;}"
-    ".block-container button[kind='secondary'],.block-container button[kind='primary']{font-family:'Jua',sans-serif!important;border-radius:10px!important;width:100%!important;height:102px!important;min-height:102px!important;padding:7px 9px!important;display:flex!important;flex-direction:column!important;align-items:flex-start!important;justify-content:flex-start!important;text-align:left!important;margin-bottom:0!important;}"
+    ".block-container button[kind='secondary'],.block-container button[kind='primary']{font-family:'Jua',sans-serif!important;border-radius:10px!important;width:100%!important;height:102px!important;min-height:102px!important;padding:7px 8px!important;display:flex!important;flex-direction:column!important;align-items:flex-start!important;justify-content:flex-start!important;text-align:left!important;margin-bottom:0!important;}"
     ".block-container button[kind='secondary']{border:1.5px solid #F3C6CF!important;background:rgba(255,255,255,0.95)!important;}"
     ".block-container button[kind='primary']{border:3.5px solid #FF5E7E!important;background:#FFF8FA!important;}"
     f".block-container button[kind='secondary'] {GT} div,.block-container button[kind='primary'] {GT} div{{width:100%!important;justify-content:flex-start!important;align-items:flex-start!important;}}"
-    ".block-container button[kind='secondary'] p,.block-container button[kind='primary'] p{width:100%!important;text-align:left!important;margin:0!important;font-size:19px!important;font-weight:900!important;line-height:1.15!important;color:#5C4B51!important;}"
+    ".block-container button[kind='secondary'] p,.block-container button[kind='primary'] p{width:100%!important;text-align:left!important;margin:0!important;font-size:18px!important;font-weight:900!important;line-height:1.15!important;color:#5C4B51!important;white-space:nowrap!important;overflow:hidden!important;text-overflow:ellipsis!important;}"
     ".block-container div[class*='st-key-day_sun_'] button p{color:#E53935!important;}"
     ".block-container div[class*='st-key-day_sat_'] button p{color:#1E88E5!important;}"
-    ".cal-empty{height:102px;background:rgba(255,255,255,0.72);border:1.5px solid #F3C6CF;border-radius:10px;margin-bottom:0!important;}"
+    ".cal-empty{height:102px;background:rgba(255,255,255,0.72);border:1.5px solid #F3C6CF;border-radius:10px;margin-bottom:0!important;display:flex;align-items:center;justify-content:center;}"
     ".cal-badges-overlay{position:relative;height:0;pointer-events:none;z-index:10;margin:0!important;padding:0!important;}"
     ".cal-badges-box{position:relative;top:-68px;left:8px;right:8px;display:flex;flex-wrap:wrap;gap:3px;}"
     ".block-container button[kind='tertiary']{height:32px!important;min-height:32px!important;padding:0 12px!important;border-radius:16px!important;font-size:13px!important;font-weight:700!important;color:#4A3B40!important;border:1.5px solid #5C4B51!important;background:#FFF!important;width:100%!important;box-shadow:0 1px 3px rgba(0,0,0,0.06)!important;}"
@@ -274,19 +330,24 @@ for m in st.session_state.members:
 
 today_s = date.today().strftime("%Y-%m-%d")
 cur_f = st.session_state.filter_member
+pool_len = len(assets) if assets else (len(stickers) if stickers else 1)
+empty_slot_counter = 0
 
-for wk in cal_mat:
+for wk_idx, wk in enumerate(cal_mat):
     cols = st.columns(7, gap="small")
     for idx, d_num in enumerate(wk):
         with cols[idx]:
             if d_num == 0:
-                st.markdown(tag("div", 'class="cal-empty"', ""), unsafe_allow_html=True)
+                a_idx = ((sel_month - 1) * 5 + empty_slot_counter) % pool_len
+                rot = -8 if empty_slot_counter % 2 == 0 else 8
+                empty_slot_counter += 1
+                st.markdown(tag("div", 'class="cal-empty"', asset_img(a_idx, 68, f"transform:rotate({rot}deg);opacity:0.95;")), unsafe_allow_html=True)
             else:
                 c_dt = date(sel_year, sel_month, d_num)
                 c_str = c_dt.strftime("%Y-%m-%d")
                 is_hol = c_dt in kr_hol
-                h_name = kr_hol.get(c_dt, "").replace("기독탄신일", "성탄절")
-                top_l = f"{d_num} {h_name[:4]}".strip() + (" *" if c_str == st.session_state.selected_date else "")
+                h_name = clean_holiday_name(kr_hol.get(c_dt, ""))
+                top_l = f"{d_num} {h_name}".strip() + (" *" if c_str == st.session_state.selected_date else "")
                 if idx == 0 or is_hol:
                     role = "sun"
                 elif idx == 6:
@@ -309,9 +370,15 @@ for wk in cal_mat:
                 b_html = "".join([tag("span", f'class="badge" style="background:{m_map.get(p, dict()).get("color", "#EEE")};"', f'{icon_img(m_map.get(p, dict()).get("sticker_idx", 0), 15)} {p}') for p in act_m])
                 st.markdown(tag("div", 'class="cal-badges-overlay"', tag("div", 'class="cal-badges-box"', b_html)), unsafe_allow_html=True)
 
-s1, s2, s3 = ((sel_month-1)*4+2)%35, ((sel_month-1)*4+10)%35, ((sel_month-1)*4+26)%35
-deco = tag("div", 'style="position:relative;top:-500px;left:-14px;width:58px;"', icon_img(s1, 56)) + tag("div", 'style="position:relative;top:-345px;left:calc(100% - 40px);width:58px;"', icon_img(s2, 56)) + tag("div", 'style="position:relative;top:-155px;left:48%;width:58px;"', icon_img(s3, 56))
-st.markdown(tag("div", 'style="position:relative;height:0;pointer-events:none;z-index:20;"', deco), unsafe_allow_html=True)
+num_weeks = len(cal_mat)
+cal_h = num_weeks * 106
+edge_idx1 = ((sel_month - 1) * 5 + empty_slot_counter) % pool_len
+edge_idx2 = ((sel_month - 1) * 5 + empty_slot_counter + 1) % pool_len
+deco = (
+    tag("div", f'style="position:absolute;top:-{cal_h + 36}px;right:-24px;"', asset_img(edge_idx1, 66, "transform:rotate(10deg);"))
+    + tag("div", 'style="position:absolute;top:-28px;left:-24px;"', asset_img(edge_idx2, 66, "transform:rotate(-10deg);"))
+)
+st.markdown(tag("div", 'style="position:relative;height:0;width:100%;pointer-events:none;z-index:20;"', deco), unsafe_allow_html=True)
 
 sel_d = st.session_state.selected_date
 st.markdown(tag("div", 'class="detail-section-wrap"', tag("h3", 'style="margin:0 0 10px 0;"', f"{icon_img(9, 36)} {sel_d} 세부 업무 일정")), unsafe_allow_html=True)
